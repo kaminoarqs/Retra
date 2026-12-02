@@ -124,3 +124,13 @@ jobs:
 
       - name: Assemble debug APK
         run: ./gradlew --no-daemon --console=plain :app:assembleDebug --stacktrace
+
+      - name: Assemble debug APK
+        run: ./gradlew --no-daemon --console=plain :app:assembleDebug --stacktrace
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Retra-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          

@@ -179,7 +179,13 @@ internal fun MainActivity.importUri(
     uri: Uri,
     forcedId: String? = null,
     forcedTitle: String? = null
-): NativeLibraryItem {
+): NativeLibraryItem = importUriAll(uri, forcedId, forcedTitle).first()
+
+internal fun MainActivity.importUriAll(
+    uri: Uri,
+    forcedId: String? = null,
+    forcedTitle: String? = null
+): List<NativeLibraryItem> {
     val fileInfo = fileOps.queryFileInfo(uri)
     val displayName = fileInfo.first ?: "game.gba"
     val reportedSize = fileInfo.second
@@ -192,166 +198,155 @@ internal fun MainActivity.importUri(
         )
     }
 
-    var journal = importJournal.begin(uri.toString(), displayName)
-    val stagingId = journal.transactionId
-    val stagingDir = File(cacheDir, "rom_imports/${fileOps.sanitizeFileName(stagingId)}").apply { mkdirs() }
+    val batchStagingId = UUID.randomUUID().toString()
+    val stagingDir = File(cacheDir, "rom_imports/${fileOps.sanitizeFileName(batchStagingId)}").apply { mkdirs() }
     val sourceFile = File(stagingDir, "source.$extension")
+    val activeJournals = mutableListOf<ImportJournal.Entry>()
 
     try {
         copyUriToFile(uri, sourceFile, maxBytesForExtension(extension))
         val copiedSize = sourceFile.length()
 
-        var stagedLaunch: File? = null
-        var stagedPatch: File? = null
-        var archiveRomEntryName: String? = null
-        var system = inferSystemFromExtension(extension)
-
-        when {
+        val payloads: List<ExtractedArchivePayload> = when {
             extension == "zip" -> {
-                val extracted = extractSupportedFromZip(sourceFile, "payload", stagingDir)
-                stagedLaunch = extracted.romFile
-                stagedPatch = extracted.patchFile
-                archiveRomEntryName = extracted.romEntryName
-                if (stagedLaunch == null && stagedPatch == null) {
-                    throw IllegalArgumentException("ZIP has no supported ROM or patch")
+                val all = extractAllSupportedFromZip(sourceFile, "payload", stagingDir)
+                if (all.isEmpty()) throw IllegalArgumentException("ZIP has no supported ROM or patch")
+                if (forcedId != null && all.size > 1) {
+                    throw IllegalArgumentException("Choose a single ROM or single-ROM ZIP to reconnect")
                 }
-                system = stagedLaunch?.let { inferSystemFromExtension(it.extension.lowercase(Locale.US)) } ?: "PATCH"
+                all
             }
-
             extension == "mgba" && looksLikeZip(sourceFile) -> {
                 val extracted = extractSupportedFromZip(sourceFile, "payload", stagingDir)
-                stagedLaunch = extracted.romFile
-                stagedPatch = extracted.patchFile
-                archiveRomEntryName = extracted.romEntryName
-                if (stagedLaunch == null && stagedPatch == null) {
+                if (extracted.romFile == null && extracted.patchFile == null) {
                     throw IllegalArgumentException(".mgba bundle has no supported ROM or patch")
                 }
-                system = stagedLaunch?.let { inferSystemFromExtension(it.extension.lowercase(Locale.US)) } ?: "PATCH"
+                listOf(extracted)
             }
-
-            extension in PATCH_EXTENSIONS -> {
-                stagedPatch = sourceFile
-                system = "PATCH"
-            }
-
-            extension in PLAYABLE_EXTENSIONS -> stagedLaunch = sourceFile
+            extension in PATCH_EXTENSIONS -> listOf(ExtractedArchivePayload(null, sourceFile, null, null))
+            extension in PLAYABLE_EXTENSIONS -> listOf(ExtractedArchivePayload(sourceFile, null, null, null))
+            else -> emptyList()
         }
 
-        val identityFile = stagedLaunch ?: stagedPatch
-            ?: throw IllegalArgumentException("Import has no usable ROM or patch")
+        if (payloads.isEmpty()) throw IllegalArgumentException("Import has no usable ROM or patch")
 
-        // Fingerprint cache is only an optimization. SHA-256 remains the
-        // authoritative identity and is recomputed when size or mtime changes.
-        val cachedRecord = if (
-            forcedId == null && stagedPatch == null && extension in PLAYABLE_EXTENSIONS &&
-            reportedSize > 0L && sourceLastModified > 0L
-        ) {
-            romIdentityStore.findByFingerprint(uri.toString(), reportedSize, sourceLastModified)
-        } else null
-
-        val legacyIdentityHash = if (stagedLaunch != null && stagedPatch != null) {
-            legacyBundleIdentityHash(stagedLaunch, stagedPatch)
-        } else null
-        val contentHash = cachedRecord?.contentHash ?: contentIdentityHash(stagedLaunch, stagedPatch)
-        val existingByHash = cachedRecord ?: romIdentityStore.findByHash(system, contentHash)
-            ?: legacyIdentityHash?.let { romIdentityStore.findByHash(system, it) }
-        val forcedRecord = forcedId?.let { romIdentityStore.getById(it) }
-        val expectedForcedHash = forcedRecord?.contentHash?.takeIf { it.isNotBlank() }
-            ?: forcedId?.let { prefs.getString(contentHashKey(it), null) }?.takeIf { it.isNotBlank() }
-
-        if (!expectedForcedHash.isNullOrBlank() &&
-            !expectedForcedHash.equals(contentHash, ignoreCase = true) &&
-            forcedRecord?.legacyIdentityHash?.equals(contentHash, ignoreCase = true) != true
-        ) {
-            throw IllegalArgumentException("Selected file does not match this ROM")
-        }
-
-        val resolvedRecord = if (forcedId == null) existingByHash else forcedRecord
-        val resolvedId = forcedId ?: resolvedRecord?.romId ?: UUID.randomUUID().toString()
-
-        // ZIP/.mgba bundles used to discard the inner ROM filename and keep only
-        // the archive name (for example, "Harvest Moon.zip"). Automatic artwork
-        // lookup is exact-title based, so that prevented Retra from trying the
-        // much more useful inner name such as
-        // "Harvest Moon - Friends of Mineral Town (USA).gba". Keep the source
-        // URI/sourceExtension and outer archive filename for reconnects, but use
-        // the playable entry name as the automatic title/artwork hint.
-        val gameFileName = archiveRomEntryName
-            ?.substringAfterLast('/')
-            ?.substringAfterLast('\\')
-            ?.trim()
-            ?.takeIf { it.isNotBlank() }
-            ?: displayName
-        val title = forcedTitle
-            ?: resolvedRecord?.displayName?.takeIf { it.isNotBlank() }
-            ?: gameFileName.substringBeforeLast('.').ifBlank { "ROM" }
-        val restoredArchived = resolvedRecord?.archived == true
-        val reusedExisting = resolvedRecord != null
-
-        val contentDir = File(filesDir, "library_content").apply { mkdirs() }
-        fun targetFor(staged: File?, role: String): File? {
-            if (staged == null) return null
-            val ext = staged.extension.lowercase(Locale.US).ifBlank { if (role == "rom") "gba" else "bin" }
-            val suffix = when {
-                role == "rom" && stagedPatch != null -> "_rom"
-                role == "patch" && stagedLaunch != null -> "_patch"
-                else -> ""
-            }
-            val previousPath = when (role) {
-                "rom" -> resolvedRecord?.launchPath
-                "patch" -> resolvedRecord?.patchPath
-                else -> null
-            }
-            val previousFile = previousPath?.let(::File)?.takeIf {
-                it.parentFile?.absolutePath == contentDir.absolutePath &&
-                    it.extension.equals(ext, ignoreCase = true)
-            }
-            return previousFile ?: File(contentDir, "${fileOps.sanitizeFileName(resolvedId)}$suffix.$ext")
-        }
-
-        val launchTarget = targetFor(stagedLaunch, "rom")
-        val patchTarget = targetFor(stagedPatch, "patch")
-        journal = importJournal.transition(
-            journal,
-            ImportJournal.State.PREPARING,
-            platform = system,
-            romId = resolvedId,
-            contentHash = contentHash,
-            legacyIdentityHash = legacyIdentityHash,
-            launchPath = launchTarget?.absolutePath,
-            patchPath = patchTarget?.absolutePath,
-            fileSize = reportedSize.coerceAtLeast(copiedSize),
-            lastModified = sourceLastModified
-        )
-
-        if (stagedLaunch != null && launchTarget != null) fileOps.atomicCopyVerified(stagedLaunch, launchTarget)
-        if (stagedPatch != null && patchTarget != null) fileOps.atomicCopyVerified(stagedPatch, patchTarget)
-
-        journal = importJournal.transition(journal, ImportJournal.State.ROM_READY)
+        val importedItems = mutableListOf<NativeLibraryItem>()
         val sourceUri = uri.toString()
         fileOps.tryPersistReadPermission(uri)
 
-        return NativeLibraryItem(
-            id = resolvedId,
-            title = title,
-            fileName = displayName,
-            size = reportedSize.coerceAtLeast(copiedSize),
-            lastModified = sourceLastModified,
-            system = system,
-            sourceExtension = extension,
-            launchPath = launchTarget?.absolutePath,
-            patchPath = patchTarget?.absolutePath,
-            contentHash = contentHash,
-            sourceUri = sourceUri,
-            legacyIdentityHash = legacyIdentityHash,
-            importTransactionId = journal.transactionId,
-            reusedExisting = reusedExisting,
-            restoredArchived = restoredArchived
-        )
+        for (payload in payloads) {
+            val stagedLaunch = payload.romFile
+            val stagedPatch = payload.patchFile
+            val system = stagedLaunch?.let { inferSystemFromExtension(it.extension.lowercase(Locale.US)) } ?: "PATCH"
+            val entryDisplayName = payload.romEntryName
+                ?.substringAfterLast('/')
+                ?.substringAfterLast('\\')
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: displayName
+
+            var journal = importJournal.begin(sourceUri, entryDisplayName)
+            activeJournals.add(journal)
+
+            val cachedRecord = if (
+                forcedId == null && stagedPatch == null && extension in PLAYABLE_EXTENSIONS &&
+                reportedSize > 0L && sourceLastModified > 0L
+            ) {
+                romIdentityStore.findByFingerprint(sourceUri, reportedSize, sourceLastModified)
+            } else null
+
+            val legacyIdentityHash = if (stagedLaunch != null && stagedPatch != null) {
+                legacyBundleIdentityHash(stagedLaunch, stagedPatch)
+            } else null
+            val contentHash = cachedRecord?.contentHash ?: contentIdentityHash(stagedLaunch, stagedPatch)
+            val existingByHash = cachedRecord ?: romIdentityStore.findByHash(system, contentHash)
+                ?: legacyIdentityHash?.let { romIdentityStore.findByHash(system, it) }
+            val forcedRecord = forcedId?.let { romIdentityStore.getById(it) }
+            val expectedForcedHash = forcedRecord?.contentHash?.takeIf { it.isNotBlank() }
+                ?: forcedId?.let { prefs.getString(contentHashKey(it), null) }?.takeIf { it.isNotBlank() }
+
+            if (!expectedForcedHash.isNullOrBlank() &&
+                !expectedForcedHash.equals(contentHash, ignoreCase = true) &&
+                forcedRecord?.legacyIdentityHash?.equals(contentHash, ignoreCase = true) != true
+            ) {
+                throw IllegalArgumentException("Selected file does not match this ROM")
+            }
+
+            val resolvedRecord = if (forcedId == null) existingByHash else forcedRecord
+            val resolvedId = forcedId ?: resolvedRecord?.romId ?: UUID.randomUUID().toString()
+            val title = forcedTitle
+                ?: resolvedRecord?.displayName?.takeIf { it.isNotBlank() }
+                ?: entryDisplayName.substringBeforeLast('.').ifBlank { "ROM" }
+            val restoredArchived = resolvedRecord?.archived == true
+            val reusedExisting = resolvedRecord != null
+
+            val contentDir = File(filesDir, "library_content").apply { mkdirs() }
+            fun targetFor(staged: File?, role: String): File? {
+                if (staged == null) return null
+                val ext = staged.extension.lowercase(Locale.US).ifBlank { if (role == "rom") "gba" else "bin" }
+                val suffix = when {
+                    role == "rom" && stagedPatch != null -> "_rom"
+                    role == "patch" && stagedLaunch != null -> "_patch"
+                    else -> ""
+                }
+                val previousPath = when (role) {
+                    "rom" -> resolvedRecord?.launchPath
+                    "patch" -> resolvedRecord?.patchPath
+                    else -> null
+                }
+                val previousFile = previousPath?.let(::File)?.takeIf {
+                    it.parentFile?.absolutePath == contentDir.absolutePath &&
+                        it.extension.equals(ext, ignoreCase = true)
+                }
+                return previousFile ?: File(contentDir, "${fileOps.sanitizeFileName(resolvedId)}$suffix.$ext")
+            }
+
+            val launchTarget = targetFor(stagedLaunch, "rom")
+            val patchTarget = targetFor(stagedPatch, "patch")
+            val effectiveSize = stagedLaunch?.length() ?: stagedPatch?.length() ?: reportedSize.coerceAtLeast(copiedSize)
+
+            journal = importJournal.transition(
+                journal,
+                ImportJournal.State.PREPARING,
+                platform = system,
+                romId = resolvedId,
+                contentHash = contentHash,
+                legacyIdentityHash = legacyIdentityHash,
+                launchPath = launchTarget?.absolutePath,
+                patchPath = patchTarget?.absolutePath,
+                fileSize = effectiveSize,
+                lastModified = sourceLastModified
+            )
+
+            if (stagedLaunch != null && launchTarget != null) fileOps.atomicCopyVerified(stagedLaunch, launchTarget)
+            if (stagedPatch != null && patchTarget != null) fileOps.atomicCopyVerified(stagedPatch, patchTarget)
+
+            journal = importJournal.transition(journal, ImportJournal.State.ROM_READY)
+
+            importedItems.add(
+                NativeLibraryItem(
+                    id = resolvedId,
+                    title = title,
+                    fileName = entryDisplayName,
+                    size = effectiveSize,
+                    lastModified = sourceLastModified,
+                    system = system,
+                    sourceExtension = extension,
+                    launchPath = launchTarget?.absolutePath,
+                    patchPath = patchTarget?.absolutePath,
+                    contentHash = contentHash,
+                    sourceUri = sourceUri,
+                    legacyIdentityHash = legacyIdentityHash,
+                    importTransactionId = journal.transactionId,
+                    reusedExisting = reusedExisting,
+                    restoredArchived = restoredArchived
+                )
+            )
+        }
+
+        return importedItems
     } catch (error: Exception) {
-        // Synchronous failures can be discarded immediately; process/device
-        // death leaves the journal on disk for recoverInterruptedImports().
-        importJournal.discard(journal)
+        activeJournals.forEach { runCatching { importJournal.discard(it) } }
         throw error
     } finally {
         stagingDir.deleteRecursively()
@@ -434,6 +429,57 @@ internal fun MainActivity.extractSupportedFromZip(
     )
 }
 
+internal fun MainActivity.extractAllSupportedFromZip(
+    zipFile: File,
+    id: String,
+    outputDir: File,
+    maxEntries: Int = MAX_ZIP_ENTRIES.coerceAtLeast(2000)
+): List<ExtractedArchivePayload> {
+    val romPayloads = mutableListOf<ExtractedArchivePayload>()
+    var singlePatchFile: File? = null
+    var singlePatchEntryName: String? = null
+    var entryCount = 0
+
+    ZipInputStream(BufferedInputStream(FileInputStream(zipFile))).use { zip ->
+        while (true) {
+            val entry = zip.nextEntry ?: break
+            entryCount++
+            if (entryCount > maxEntries) throw IllegalArgumentException("Archive has too many files")
+            if (entry.isDirectory) {
+                zip.closeEntry()
+                continue
+            }
+
+            val entryName = entry.name.substringAfterLast('/')
+            val ext = entryName.substringAfterLast('.', "").lowercase(Locale.US)
+
+            if (ext in PLAYABLE_EXTENSIONS) {
+                val out = File(
+                    outputDir,
+                    "${fileOps.sanitizeFileName("${id}_${romPayloads.size}")}_rom.${if (ext.isBlank()) "gba" else ext}"
+                )
+                copyLimited(zip, out, MAX_ROM_BYTES)
+                romPayloads.add(ExtractedArchivePayload(out, null, entryName, null))
+            } else if (singlePatchFile == null && ext in PATCH_EXTENSIONS) {
+                val out = File(outputDir, "${fileOps.sanitizeFileName(id)}_patch.$ext")
+                copyLimited(zip, out, MAX_PATCH_BYTES)
+                singlePatchFile = out
+                singlePatchEntryName = entryName
+            }
+            zip.closeEntry()
+        }
+    }
+
+    if (romPayloads.size == 1 && singlePatchFile != null) {
+        return listOf(romPayloads[0].copy(patchFile = singlePatchFile, patchEntryName = singlePatchEntryName))
+    }
+    if (romPayloads.isEmpty() && singlePatchFile != null) {
+        return listOf(ExtractedArchivePayload(null, singlePatchFile, null, singlePatchEntryName))
+    }
+    return romPayloads
+}
+
+
 internal fun MainActivity.copyLimited(input: java.io.InputStream, target: File, maxBytes: Long) {
     target.parentFile?.mkdirs()
     var total = 0L
@@ -477,8 +523,9 @@ internal fun MainActivity.looksLikeZip(file: File): Boolean {
 
 internal fun MainActivity.maxBytesForExtension(extension: String): Long {
     return when (extension) {
-        in PATCH_EXTENSIONS -> MAX_PATCH_BYTES
-        "zip", "mgba" -> MAX_ROM_BYTES + MAX_PATCH_BYTES
+        in PATCH_EXTENSIONS -> MAX_PATCH_BYTE
+        "zip" -> 1024L * 1024L * 1024L
+        "mgba" -> MAX_ROM_BYTES + MAX_PATCH_BYTES
         else -> MAX_ROM_BYTES
     }
 }

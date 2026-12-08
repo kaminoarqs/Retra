@@ -523,7 +523,7 @@ internal fun MainActivity.looksLikeZip(file: File): Boolean {
 
 internal fun MainActivity.maxBytesForExtension(extension: String): Long {
     return when (extension) {
-        in PATCH_EXTENSIONS -> MAX_PATCH_BYTE
+        in PATCH_EXTENSIONS -> MAX_PATCH_BYTES
         "zip" -> 1024L * 1024L * 1024L
         "mgba" -> MAX_ROM_BYTES + MAX_PATCH_BYTES
         else -> MAX_ROM_BYTES

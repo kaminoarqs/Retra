@@ -388,10 +388,12 @@ class MainActivity : AppCompatActivity() {
 
                 uris.forEach { uri ->
                     try {
-                        val item = importUri(uri)
-                        persistNativeItem(item)
-                        runOnUiThread { notifyWebImported(item) }
-                        imported++
+                        val items = importUriAll(uri)
+                        items.forEach { item ->
+                            persistNativeItem(item)
+                            runOnUiThread { notifyWebImported(item) }
+                            imported++
+                        }
                     } catch (e: Exception) {
                         failed++
                         runOnUiThread {

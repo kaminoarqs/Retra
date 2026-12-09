@@ -75,4 +75,5 @@ dependencies {
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.room.testing)
+    implementation("org.apache.commons:commons-compress:1.27.1")
 }

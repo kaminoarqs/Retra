@@ -51,7 +51,7 @@ internal fun MainActivity.findAutomaticPatchForRom(romId: String, fileName: Stri
 }
 
 internal fun MainActivity.launchNativeItem(id: String, title: String, fileName: String, system: String) {
-    val launchPath = prefs.getString(contentPathKey(id), null)
+    var launchPath = prefs.getString(contentPathKey(id), null)
     val patchPath = prefs.getString(patchPathKey(id), null)
 
         // Lazy Central Directory extraction: unpack only this 1 ROM on first tap

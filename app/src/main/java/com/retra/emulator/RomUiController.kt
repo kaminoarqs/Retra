@@ -527,10 +527,6 @@ internal fun MainActivity.indexZipCentralDirectory(
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
                 if (entry.isDirectory) continue
-            }
-          }
-       }
-      }
                 val fullEntryPath = entry.name
                 val entryFileName = fullEntryPath.substringAfterLast('/').substringAfterLast('\\').trim()
                 if (entryFileName.isBlank()) continue
@@ -576,11 +572,10 @@ internal fun MainActivity.indexZipCentralDirectory(
                         reusedExisting = resolvedRecord != null,
                         restoredArchived = resolvedRecord?.archived == true
                     )
-                )
+               }
             }
-        }
-    }
-
+         }
+       }
     if (importedItems.isEmpty()) {
         throw IllegalArgumentException("ZIP has no supported ROMs")
     }
@@ -614,6 +609,7 @@ internal fun MainActivity.materializeZipEntryToLibrary(
         }
     }
   }
+}
     // Upgrade stored path & real SHA-256 content hash now that the single ROM is unpacked
     val realHash = contentIdentityHash(targetFile, null)
     prefs.edit()

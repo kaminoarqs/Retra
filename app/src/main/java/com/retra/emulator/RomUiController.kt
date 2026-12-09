@@ -523,7 +523,7 @@ internal fun MainActivity.indexZipCentralDirectory(
     pfd.use { descriptor ->
     FileInputStream(descriptor.fileDescriptor).channel.use { channel ->
     ZipFile.Builder().setSeekableByteChannel(channel).get().use { zip ->
-            val entries = zip.entries()
+            val entries = zip.entries
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
                 if (entry.isDirectory) continue
@@ -572,6 +572,7 @@ internal fun MainActivity.indexZipCentralDirectory(
                         reusedExisting = resolvedRecord != null,
                         restoredArchived = resolvedRecord?.archived == true
                     )
+                   )
                }
             }
          }

@@ -8,6 +8,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
 import org.apache.commons.compress.archivers.zip.ZipFile
 import java.util.zip.ZipInputStream
 import com.retra.emulator.MainActivity.Companion.IMPORT_EXTENSIONS
@@ -60,12 +61,17 @@ internal fun MainActivity.launchNativeItem(id: String, title: String, fileName: 
         val zipEntryPath = prefs.getString("zip_cd_entry_$id", null)
         if (!zipUriStr.isNullOrBlank() && !zipEntryPath.isNullOrBlank()) {
             try {
-                val extractedFile = materializeZipEntryToLibrary(id, Uri.parse(zipUriStr), zipEntryPath)
+                val is7z = prefs.getString("zip_cd_type_$id", "zip") == "7z"          
+                val extractedFile = if (is7z) {
+                    materialize7zEntryToLibrary(id, Uri.parse(zipUriStr), zipEntryPath) 
+                }  else {
+                    materializeZipEntryToLibrary(id, Uri.parse(zipUriStr), zipEntryPath)
+                }
                 launchPath = extractedFile.absolutePath
             } catch (e: Exception) {
                 RetraNotice.makeText(
                     this,
-                    "Could not extract from ZIP: ${e.message ?: "archive unavailable"}",
+                    "Could not extract from archive: ${e.message ?: "archive unavailable"}",
                     RetraNotice.LENGTH_LONG
                 ).show()
                 requestLocate(id, title, fileName, system)
@@ -215,7 +221,7 @@ internal fun MainActivity.importUriAll(
 
     if (extension !in IMPORT_EXTENSIONS) {
         throw IllegalArgumentException(
-            "Supported: .mgba, .gba, .gbc, .gb, .zip, .ips, .ups, .bps"
+            "Supported: .mgba, .gba, .gbc, .gb, .zip, .7z, .ips, .ups, .bps"
         )
     }
 
@@ -224,7 +230,9 @@ internal fun MainActivity.importUriAll(
     if (extension == "zip") {
         return indexZipCentralDirectory(uri, displayName, sourceLastModified, forcedId, forcedTitle)
     }
-    
+     if (extension == "7z") {
+        return index7zCentralDirectory(uri, displayName, sourceLastModified, forcedId, forcedTitle)
+    }
     val batchStagingId = UUID.randomUUID().toString()
     val stagingDir = File(cacheDir, "rom_imports/${fileOps.sanitizeFileName(batchStagingId)}").apply { mkdirs() }
     val sourceFile = File(stagingDir, "source.$extension")
@@ -611,6 +619,146 @@ internal fun MainActivity.materializeZipEntryToLibrary(
     }
  }
 
+    internal fun MainActivity.index7zCentralDirectory(
+    uri: Uri,
+    archiveDisplayName: String,
+    sourceLastModified: Long,
+    forcedId: String?,
+    forcedTitle: String?
+): List<NativeLibraryItem> {
+    fileOps.tryPersistReadPermission(uri)
+    val sourceUri = uri.toString()
+    val importedItems = mutableListOf<NativeLibraryItem>()
+
+    val pfd = contentResolver.openFileDescriptor(uri, "r")
+        ?: throw IllegalStateException("Unable to open 7z file")
+
+    pfd.use { descriptor ->
+        FileInputStream(descriptor.fileDescriptor).channel.use { channel ->
+            SevenZFile.Builder().setSeekableByteChannel(channel).get().use { sevenZ ->
+                for (entry in sevenZ.entries) {
+                    if (entry.isDirectory) continue
+
+                    val fullEntryPath = entry.name ?: continue
+                    val entryFileName = fullEntryPath.substringAfterLast('/').substringAfterLast('\\').trim()
+                    if (entryFileName.isBlank()) continue
+
+                    val ext = entryFileName.substringAfterLast('.', "").lowercase(Locale.US)
+                    if (ext !in PLAYABLE_EXTENSIONS) continue
+
+                    val system = inferSystemFromExtension(ext)
+                    val entrySize = entry.size.coerceAtLeast(0L)
+                    val cdHash = "7z_cd_${java.lang.Long.toHexString(entry.crcValue)}_$entrySize"
+
+                    val existingByHash = romIdentityStore.findByHash(system, cdHash)
+                    val forcedRecord = forcedId?.let { romIdentityStore.getById(it) }
+                    val resolvedRecord = if (forcedId == null) existingByHash else forcedRecord
+                    val resolvedId = forcedId ?: resolvedRecord?.romId ?: UUID.randomUUID().toString()
+
+                    val title = forcedTitle
+                        ?: resolvedRecord?.displayName?.takeIf { it.isNotBlank() }
+                        ?: entryFileName.substringBeforeLast('.').ifBlank { archiveDisplayName.substringBeforeLast('.') }
+
+                    prefs.edit()
+                        .putString("zip_cd_uri_$resolvedId", sourceUri)
+                        .putString("zip_cd_entry_$resolvedId", fullEntryPath)
+                        .putString("zip_cd_type_$resolvedId", "7z")
+                        .apply()
+
+                    importedItems.add(
+                        NativeLibraryItem(
+                            id = resolvedId,
+                            title = title,
+                            fileName = entryFileName,
+                            size = entrySize,
+                            lastModified = sourceLastModified,
+                            system = system,
+                            sourceExtension = "7z",
+                            launchPath = resolvedRecord?.launchPath,
+                            patchPath = resolvedRecord?.patchPath,
+                            contentHash = cdHash,
+                            sourceUri = sourceUri,
+                            legacyIdentityHash = null,
+                            importTransactionId = null,
+                            reusedExisting = resolvedRecord != null,
+                            restoredArchived = resolvedRecord?.archived == true
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    if (importedItems.isEmpty()) {
+        throw IllegalArgumentException("7z has no supported ROMs")
+    }
+    if (forcedId != null && importedItems.size > 1) {
+        throw IllegalArgumentException("Choose a single ROM or single-ROM archive to reconnect")
+    }
+
+    return importedItems
+}
+
+internal fun MainActivity.materialize7zEntryToLibrary(
+    id: String,
+    archiveUri: Uri,
+    entryPath: String
+): File {
+    val contentDir = File(filesDir, "library_content").apply { mkdirs() }
+    val ext = entryPath.substringAfterLast('.', "gba").lowercase(Locale.US).ifBlank { "gba" }
+    val targetFile = File(contentDir, "${fileOps.sanitizeFileName(id)}.$ext")
+
+    val pfd = contentResolver.openFileDescriptor(archiveUri, "r")
+        ?: throw IllegalStateException("Unable to open source 7z")
+
+    pfd.use { descriptor ->
+        FileInputStream(descriptor.fileDescriptor).channel.use { channel ->
+            SevenZFile.Builder().setSeekableByteChannel(channel).get().use { sevenZ ->
+                var found = false
+                while (true) {
+                    val entry = sevenZ.nextEntry ?: break
+                    if (entry.name == entryPath) {
+                        sevenZ.getInputStream(entry).use { input ->
+                            copyLimited(input, targetFile, MAX_ROM_BYTES)
+                        }
+                        found = true
+                        break
+                    }
+                }
+                if (!found) {
+                    throw IllegalStateException("ROM entry missing inside 7z")
+                }
+            }
+        }
+    }
+
+    val realHash = contentIdentityHash(targetFile, null)
+    prefs.edit()
+        .putString(contentPathKey(id), targetFile.absolutePath)
+        .putString(contentHashKey(id), realHash)
+        .putBoolean(fileAvailableKey(id), true)
+        .remove("zip_cd_uri_$id")
+        .remove("zip_cd_entry_$id")
+        .remove("zip_cd_type_$id")
+        .apply()
+
+    romIdentityStore.getById(id)?.let { existing ->
+        romIdentityStore.upsert(
+            existing.copy(
+                contentHash = realHash,
+                launchPath = targetFile.absolutePath,
+                fileSize = targetFile.length(),
+                fileAvailable = true,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        romIdentityStore.addIdentityAlias(id, existing.contentHash, "7z_central_directory_crc")
+    }
+
+    return targetFile
+}
+
+    
     // Upgrade stored path & real SHA-256 content hash now that the single ROM is unpacked
     val realHash = contentIdentityHash(targetFile, null)
     prefs.edit()

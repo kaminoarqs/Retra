@@ -8,7 +8,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
-import java.util.zip.ZipFile
+import org.apache.commons.compress.archivers.zip.ZipFile
 import java.util.zip.ZipInputStream
 import com.retra.emulator.MainActivity.Companion.IMPORT_EXTENSIONS
 import com.retra.emulator.MainActivity.Companion.MAX_PATCH_BYTES
@@ -521,12 +521,16 @@ internal fun MainActivity.indexZipCentralDirectory(
         ?: throw IllegalStateException("Unable to open ZIP file")
 
     pfd.use { descriptor ->
-        ZipFile("/proc/self/fd/${descriptor.fd}").use { zip ->
+    FileInputStream(descriptor.fileDescriptor).channel.use { channel ->
+    ZipFile.Builder().setSeekableByteChannel(channel).get().use { zip ->
             val entries = zip.entries()
             while (entries.hasMoreElements()) {
                 val entry = entries.nextElement()
                 if (entry.isDirectory) continue
-
+            }
+          }
+       }
+      }
                 val fullEntryPath = entry.name
                 val entryFileName = fullEntryPath.substringAfterLast('/').substringAfterLast('\\').trim()
                 if (entryFileName.isBlank()) continue
@@ -600,7 +604,8 @@ internal fun MainActivity.materializeZipEntryToLibrary(
         ?: throw IllegalStateException("Unable to open source ZIP")
 
     pfd.use { descriptor ->
-        ZipFile("/proc/self/fd/${descriptor.fd}").use { zip ->
+    FileInputStream(descriptor.fileDescriptor).channel.use { channel ->
+    ZipFile.Builder().setSeekableByteChannel(channel).get().use { zip ->
             val entry = zip.getEntry(entryPath)
                 ?: throw IllegalStateException("ROM entry missing inside ZIP")
             zip.getInputStream(entry).use { input ->
@@ -608,7 +613,7 @@ internal fun MainActivity.materializeZipEntryToLibrary(
             }
         }
     }
-
+  }
     // Upgrade stored path & real SHA-256 content hash now that the single ROM is unpacked
     val realHash = contentIdentityHash(targetFile, null)
     prefs.edit()

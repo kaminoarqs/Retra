@@ -618,14 +618,14 @@ internal fun MainActivity.materializeZipEntryToLibrary(
         }
     }
  }
-
+}
     internal fun MainActivity.index7zCentralDirectory(
     uri: Uri,
     archiveDisplayName: String,
     sourceLastModified: Long,
     forcedId: String?,
     forcedTitle: String?
-): List<NativeLibraryItem> {
+    List<NativeLibraryItem> {
     fileOps.tryPersistReadPermission(uri)
     val sourceUri = uri.toString()
     val importedItems = mutableListOf<NativeLibraryItem>()

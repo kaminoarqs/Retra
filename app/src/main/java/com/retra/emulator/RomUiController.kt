@@ -618,6 +618,31 @@ internal fun MainActivity.materializeZipEntryToLibrary(
         }
     }
  }
+
+// Upgrade stored path & real SHA-256 content hash now that the single ROM is unpacked
+    val realHash = contentIdentityHash(targetFile, null)
+    prefs.edit()
+        .putString(contentPathKey(id), targetFile.absolutePath)
+        .putString(contentHashKey(id), realHash)
+        .putBoolean(fileAvailableKey(id), true)
+        .remove("zip_cd_uri_$id")
+        .remove("zip_cd_entry_$id")
+        .apply()
+
+    romIdentityStore.getById(id)?.let { existing ->
+        romIdentityStore.upsert(
+            existing.copy(
+                contentHash = realHash,
+                launchPath = targetFile.absolutePath,
+                fileSize = targetFile.length(),
+                fileAvailable = true,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        romIdentityStore.addIdentityAlias(id, existing.contentHash, "zip_central_directory_crc")
+    }
+
+    return targetFile
 }
     internal fun MainActivity.index7zCentralDirectory(
     uri: Uri,
@@ -759,31 +784,7 @@ internal fun MainActivity.materialize7zEntryToLibrary(
 }
 
     
-    // Upgrade stored path & real SHA-256 content hash now that the single ROM is unpacked
-    val realHash = contentIdentityHash(targetFile, null)
-    prefs.edit()
-        .putString(contentPathKey(id), targetFile.absolutePath)
-        .putString(contentHashKey(id), realHash)
-        .putBoolean(fileAvailableKey(id), true)
-        .remove("zip_cd_uri_$id")
-        .remove("zip_cd_entry_$id")
-        .apply()
-
-    romIdentityStore.getById(id)?.let { existing ->
-        romIdentityStore.upsert(
-            existing.copy(
-                contentHash = realHash,
-                launchPath = targetFile.absolutePath,
-                fileSize = targetFile.length(),
-                fileAvailable = true,
-                updatedAt = System.currentTimeMillis()
-            )
-        )
-        romIdentityStore.addIdentityAlias(id, existing.contentHash, "zip_central_directory_crc")
-    }
-
-    return targetFile
-}
+    
 
 internal fun MainActivity.copyLimited(input: java.io.InputStream, target: File, maxBytes: Long) {
     target.parentFile?.mkdirs()

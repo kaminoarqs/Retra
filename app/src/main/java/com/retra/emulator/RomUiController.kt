@@ -650,7 +650,7 @@ internal fun MainActivity.materializeZipEntryToLibrary(
     sourceLastModified: Long,
     forcedId: String?,
     forcedTitle: String?
-    List<NativeLibraryItem> {
+ ): List<NativeLibraryItem> {
     fileOps.tryPersistReadPermission(uri)
     val sourceUri = uri.toString()
     val importedItems = mutableListOf<NativeLibraryItem>()

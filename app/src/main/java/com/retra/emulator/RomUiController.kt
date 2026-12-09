@@ -8,6 +8,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
+import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 import com.retra.emulator.MainActivity.Companion.IMPORT_EXTENSIONS
 import com.retra.emulator.MainActivity.Companion.MAX_PATCH_BYTES
@@ -53,6 +54,26 @@ internal fun MainActivity.launchNativeItem(id: String, title: String, fileName: 
     val launchPath = prefs.getString(contentPathKey(id), null)
     val patchPath = prefs.getString(patchPathKey(id), null)
 
+        // Lazy Central Directory extraction: unpack only this 1 ROM on first tap
+    if (launchPath.isNullOrBlank() || !File(launchPath).exists()) {
+        val zipUriStr = prefs.getString("zip_cd_uri_$id", null)
+        val zipEntryPath = prefs.getString("zip_cd_entry_$id", null)
+        if (!zipUriStr.isNullOrBlank() && !zipEntryPath.isNullOrBlank()) {
+            try {
+                val extractedFile = materializeZipEntryToLibrary(id, Uri.parse(zipUriStr), zipEntryPath)
+                launchPath = extractedFile.absolutePath
+            } catch (e: Exception) {
+                RetraNotice.makeText(
+                    this,
+                    "Could not extract from ZIP: ${e.message ?: "archive unavailable"}",
+                    RetraNotice.LENGTH_LONG
+                ).show()
+                requestLocate(id, title, fileName, system)
+                return
+            }
+        }
+    }
+    
     if (!patchPath.isNullOrBlank() && launchPath.isNullOrBlank()) {
         val patchFile = File(patchPath)
         if (!patchFile.exists()) {
@@ -198,6 +219,12 @@ internal fun MainActivity.importUriAll(
         )
     }
 
+    
+        // Fast path: index .zip Central Directory directly from storage (0 MB extracted)
+    if (extension == "zip") {
+        return indexZipCentralDirectory(uri, displayName, sourceLastModified, forcedId, forcedTitle)
+    }
+    
     val batchStagingId = UUID.randomUUID().toString()
     val stagingDir = File(cacheDir, "rom_imports/${fileOps.sanitizeFileName(batchStagingId)}").apply { mkdirs() }
     val sourceFile = File(stagingDir, "source.$extension")
@@ -479,6 +506,134 @@ internal fun MainActivity.extractAllSupportedFromZip(
     return romPayloads
 }
 
+internal fun MainActivity.indexZipCentralDirectory(
+    uri: Uri,
+    archiveDisplayName: String,
+    sourceLastModified: Long,
+    forcedId: String?,
+    forcedTitle: String?
+): List<NativeLibraryItem> {
+    fileOps.tryPersistReadPermission(uri)
+    val sourceUri = uri.toString()
+    val importedItems = mutableListOf<NativeLibraryItem>()
+
+    val pfd = contentResolver.openFileDescriptor(uri, "r")
+        ?: throw IllegalStateException("Unable to open ZIP file")
+
+    pfd.use { descriptor ->
+        ZipFile("/proc/self/fd/${descriptor.fd}").use { zip ->
+            val entries = zip.entries()
+            while (entries.hasMoreElements()) {
+                val entry = entries.nextElement()
+                if (entry.isDirectory) continue
+
+                val fullEntryPath = entry.name
+                val entryFileName = fullEntryPath.substringAfterLast('/').substringAfterLast('\\').trim()
+                if (entryFileName.isBlank()) continue
+
+                val ext = entryFileName.substringAfterLast('.', "").lowercase(Locale.US)
+                if (ext !in PLAYABLE_EXTENSIONS) continue
+
+                val system = inferSystemFromExtension(ext)
+                val entrySize = entry.size.coerceAtLeast(0L)
+                // Lightweight deterministic hash from Central Directory CRC32 + uncompressed size
+                val cdHash = "zip_cd_${java.lang.Long.toHexString(entry.crc)}_$entrySize"
+
+                val existingByHash = romIdentityStore.findByHash(system, cdHash)
+                val forcedRecord = forcedId?.let { romIdentityStore.getById(it) }
+                val resolvedRecord = if (forcedId == null) existingByHash else forcedRecord
+                val resolvedId = forcedId ?: resolvedRecord?.romId ?: UUID.randomUUID().toString()
+
+                val title = forcedTitle
+                    ?: resolvedRecord?.displayName?.takeIf { it.isNotBlank() }
+                    ?: entryFileName.substringBeforeLast('.').ifBlank { archiveDisplayName.substringBeforeLast('.') }
+
+                // Store lightweight Central Directory pointer for on-demand launch
+                prefs.edit()
+                    .putString("zip_cd_uri_$resolvedId", sourceUri)
+                    .putString("zip_cd_entry_$resolvedId", fullEntryPath)
+                    .apply()
+
+                importedItems.add(
+                    NativeLibraryItem(
+                        id = resolvedId,
+                        title = title,
+                        fileName = entryFileName,
+                        size = entrySize,
+                        lastModified = sourceLastModified,
+                        system = system,
+                        sourceExtension = "zip",
+                        launchPath = resolvedRecord?.launchPath,
+                        patchPath = resolvedRecord?.patchPath,
+                        contentHash = cdHash,
+                        sourceUri = sourceUri,
+                        legacyIdentityHash = null,
+                        importTransactionId = null,
+                        reusedExisting = resolvedRecord != null,
+                        restoredArchived = resolvedRecord?.archived == true
+                    )
+                )
+            }
+        }
+    }
+
+    if (importedItems.isEmpty()) {
+        throw IllegalArgumentException("ZIP has no supported ROMs")
+    }
+    if (forcedId != null && importedItems.size > 1) {
+        throw IllegalArgumentException("Choose a single ROM or single-ROM ZIP to reconnect")
+    }
+
+    return importedItems
+}
+
+internal fun MainActivity.materializeZipEntryToLibrary(
+    id: String,
+    zipUri: Uri,
+    entryPath: String
+): File {
+    val contentDir = File(filesDir, "library_content").apply { mkdirs() }
+    val ext = entryPath.substringAfterLast('.', "gba").lowercase(Locale.US).ifBlank { "gba" }
+    val targetFile = File(contentDir, "${fileOps.sanitizeFileName(id)}.$ext")
+
+    val pfd = contentResolver.openFileDescriptor(zipUri, "r")
+        ?: throw IllegalStateException("Unable to open source ZIP")
+
+    pfd.use { descriptor ->
+        ZipFile("/proc/self/fd/${descriptor.fd}").use { zip ->
+            val entry = zip.getEntry(entryPath)
+                ?: throw IllegalStateException("ROM entry missing inside ZIP")
+            zip.getInputStream(entry).use { input ->
+                copyLimited(input, targetFile, MAX_ROM_BYTES)
+            }
+        }
+    }
+
+    // Upgrade stored path & real SHA-256 content hash now that the single ROM is unpacked
+    val realHash = contentIdentityHash(targetFile, null)
+    prefs.edit()
+        .putString(contentPathKey(id), targetFile.absolutePath)
+        .putString(contentHashKey(id), realHash)
+        .putBoolean(fileAvailableKey(id), true)
+        .remove("zip_cd_uri_$id")
+        .remove("zip_cd_entry_$id")
+        .apply()
+
+    romIdentityStore.getById(id)?.let { existing ->
+        romIdentityStore.upsert(
+            existing.copy(
+                contentHash = realHash,
+                launchPath = targetFile.absolutePath,
+                fileSize = targetFile.length(),
+                fileAvailable = true,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        romIdentityStore.addIdentityAlias(id, existing.contentHash, "zip_central_directory_crc")
+    }
+
+    return targetFile
+}
 
 internal fun MainActivity.copyLimited(input: java.io.InputStream, target: File, maxBytes: Long) {
     target.parentFile?.mkdirs()
@@ -579,7 +734,7 @@ internal fun MainActivity.persistNativeItem(item: NativeLibraryItem) {
             archived = false,
             fileAvailable = item.launchPath?.let { File(it).exists() }
                 ?: item.patchPath?.let { File(it).exists() }
-                ?: false,
+                ?: !prefs.getString("zip_cd_uri_${item.id}", null).isNullOrBlank(),
             favorite = previous?.favorite ?: false,
             categoriesJson = previous?.categoriesJson ?: "[]",
             playtimeMs = previous?.playtimeMs ?: statistics.storedPlaytimeMs(item.id),

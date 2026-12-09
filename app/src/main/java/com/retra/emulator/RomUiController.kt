@@ -608,8 +608,8 @@ internal fun MainActivity.materializeZipEntryToLibrary(
             }
         }
     }
-  }
-}
+ }
+
     // Upgrade stored path & real SHA-256 content hash now that the single ROM is unpacked
     val realHash = contentIdentityHash(targetFile, null)
     prefs.edit()

@@ -33,6 +33,7 @@ class MainActivity : AppCompatActivity() {
     internal lateinit var remoteTransport: RemoteLinkTransport
     internal val multiplayerCompatibility by lazy { GbaMultiplayerCompatibility() }
     internal val fileOps by lazy { RetraFileOps(this) }
+    internal val IMPORT_EXTENSIONS = PLAYABLE_EXTENSIONS + PATCH_EXTENSIONS + setOf("zip", "7z")
 
     companion object {
         internal const val FRAME_TIME_NS = 16_742_706L
